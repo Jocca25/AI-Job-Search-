@@ -63,6 +63,8 @@ export default function App() {
     minScore: "",
     sort: "relevance",
   });
+  // What is typed in the toolbar; only reaches `filters` (and reloads) on submit.
+  const [draftFilters, setDraftFilters] = useState(filters);
   const [searchQuery, setSearchQuery] = useState("estágio junior data AI");
   const [searchLocation, setSearchLocation] = useState("Lisboa");
   const [searchHint, setSearchHint] = useState<string | null>(null);
@@ -86,6 +88,13 @@ export default function App() {
     });
     setLeads(data.items);
   }, [filters]);
+
+  const applyFilters = (change: Partial<typeof filters> = {}) => {
+    const next = { ...draftFilters, ...change };
+    setDraftFilters(next);
+    setFilters(next);
+  };
+  const hasFilters = Object.entries(filters).some(([k, v]) => k !== "sort" && v !== "");
 
   const loadTracker = useCallback(async () => {
     const data = await api.tracker();
@@ -377,15 +386,21 @@ export default function App() {
 
         {!loading && section === "leads" ? (
           <>
-            <div className="toolbar">
+            <form
+              className="toolbar"
+              onSubmit={(e) => {
+                e.preventDefault();
+                applyFilters();
+              }}
+            >
               <input
                 placeholder="Pesquisar título, empresa, fonte…"
-                value={filters.q}
-                onChange={(e) => setFilters((f) => ({ ...f, q: e.target.value }))}
+                value={draftFilters.q}
+                onChange={(e) => setDraftFilters((f) => ({ ...f, q: e.target.value }))}
               />
               <select
-                value={filters.status}
-                onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
+                value={draftFilters.status}
+                onChange={(e) => applyFilters({ status: e.target.value })}
               >
                 <option value="">Todos os estados</option>
                 <option value="new">Novas</option>
@@ -396,13 +411,13 @@ export default function App() {
               </select>
               <input
                 placeholder="Localização"
-                value={filters.location}
-                onChange={(e) => setFilters((f) => ({ ...f, location: e.target.value }))}
+                value={draftFilters.location}
+                onChange={(e) => setDraftFilters((f) => ({ ...f, location: e.target.value }))}
               />
               <select
-                value={filters.employmentType}
+                value={draftFilters.employmentType}
                 onChange={(e) =>
-                  setFilters((f) => ({ ...f, employmentType: e.target.value }))
+                  applyFilters({ employmentType: e.target.value })
                 }
               >
                 <option value="">Tipo de contrato</option>
@@ -413,8 +428,8 @@ export default function App() {
                 <option value="full_time">Full-time</option>
               </select>
               <select
-                value={filters.seniority}
-                onChange={(e) => setFilters((f) => ({ ...f, seniority: e.target.value }))}
+                value={draftFilters.seniority}
+                onChange={(e) => applyFilters({ seniority: e.target.value })}
               >
                 <option value="">Senioridade</option>
                 <option value="internship">Internship</option>
@@ -428,26 +443,32 @@ export default function App() {
                 min={0}
                 max={100}
                 placeholder="Score mín."
-                value={filters.minScore}
-                onChange={(e) => setFilters((f) => ({ ...f, minScore: e.target.value }))}
+                value={draftFilters.minScore}
+                onChange={(e) => setDraftFilters((f) => ({ ...f, minScore: e.target.value }))}
                 style={{ width: "7rem" }}
               />
               <select
-                value={filters.sort}
-                onChange={(e) => setFilters((f) => ({ ...f, sort: e.target.value }))}
+                value={draftFilters.sort}
+                onChange={(e) => applyFilters({ sort: e.target.value })}
               >
                 <option value="relevance">Relevância</option>
                 <option value="score">Match score</option>
                 <option value="date">Data descoberta</option>
               </select>
-              <button className="btn btn-primary" onClick={() => void loadLeads()}>
+              <button type="submit" className="btn btn-primary">
                 Filtrar
               </button>
-            </div>
+            </form>
 
             {leads.length === 0 ? (
               <div className="empty">
-                Ainda sem vagas. Vai a <strong>Pesquisar</strong> e clica em “Pesquisar vagas”.
+                {hasFilters ? (
+                  "Nenhuma vaga com estes filtros. Apaga ou muda os filtros e clica em “Filtrar”."
+                ) : (
+                  <>
+                    Ainda sem vagas. Vai a <strong>Pesquisar</strong> e clica em “Pesquisar vagas”.
+                  </>
+                )}
               </div>
             ) : (
               <div className="table-wrap">
