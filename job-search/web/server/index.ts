@@ -70,7 +70,7 @@ function dashboardStats(store: PlatformStore) {
       : Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
   const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
   return {
-    totalJobs: items.length,
+    totalJobs: items.filter((i) => i.leadStatus !== "dismissed").length,
     newOpportunities: items.filter((i) => i.leadStatus === "new").length,
     highMatch: items.filter((i) => (i.score100 ?? 0) >= 72).length,
     inProgress: items.filter((i) =>
@@ -83,6 +83,113 @@ function dashboardStats(store: PlatformStore) {
       .slice(0, 5),
     newThisWeek: items.filter((i) => new Date(i.discoveredAt).getTime() >= weekAgo).length,
   };
+}
+
+const MAX_RESULTS = 60;
+
+async function runLiveSearch(query: string, location: string) {
+  let store = await readStoreFromDisk();
+  store.agent = {
+    ...store.agent,
+    status: "running",
+    lastStartedAt: new Date().toISOString(),
+    currentAction: `A pesquisar: ${query}`,
+    searchQuery: query,
+    searchLocation: location,
+    lastError: null,
+  };
+  store.searchConfig = {
+    ...store.searchConfig,
+    defaultQuery: query,
+    defaultLocation: location,
+  };
+  await writeStoreToDisk(store);
+
+  try {
+    const { jobs, providers, errors } = await fetchExternalJobs(query, location);
+    if (providers.length === 0) {
+      throw new Error("Nenhum site de emprego respondeu. Verifica a ligação à internet.");
+    }
+    const { profile } = await loadCvProfile();
+    // Fetching takes seconds; reread so status changes made meanwhile are not lost.
+    store = await readStoreFromDisk();
+    const now = new Date().toISOString();
+
+    const scored = jobs.map((job) => ({ job, ...scoreJobFit(job, profile) }));
+    const askedSenior = /\b(s[eé]nior|sr|lead|head|principal|manager)\b/i.test(query);
+    const hideSenior = store.searchConfig.autoDismissSenior && !askedSenior;
+    const visible = scored.filter(
+      ({ job }) => !(hideSenior && (job.seniority === "senior" || job.seniority === "lead")),
+    );
+    const hiddenSenior = scored.length - visible.length;
+    const best = visible.sort((a, b) => b.score100 - a.score100).slice(0, MAX_RESULTS);
+
+    // Each search replaces earlier untouched feed results; anything the user acted on stays.
+    if (best.length > 0) {
+      for (const [id, item] of Object.entries(store.queue.items)) {
+        const fromFeed =
+          "provider" in item.job || ["Remotive", "Arbeitnow", "Jobicy"].includes(item.job.source);
+        const untouched =
+          item.leadStatus === "new" && item.status === "pending" && !item.notes && !item.preparedPayload;
+        if (fromFeed && untouched) delete store.queue.items[id];
+      }
+    }
+
+    let ingested = 0;
+    for (const { job, score, score100, breakdown } of best) {
+      const existing = findDuplicate(store, job);
+      if (existing && existing.jobId !== job.id) continue;
+      if (existing?.leadStatus === "dismissed") continue;
+      store.queue.items[job.id] = {
+        jobId: job.id,
+        job: existing ? { ...existing.job, ...job } : job,
+        score,
+        score100,
+        breakdown,
+        status: existing?.status ?? "pending",
+        leadStatus: existing?.leadStatus ?? "new",
+        queuedAt: existing?.queuedAt ?? now,
+        discoveredAt: existing?.discoveredAt ?? now,
+        decidedAt: existing?.decidedAt,
+        appliedAt: existing?.appliedAt ?? null,
+        notes: existing?.notes ?? null,
+        preparedPayload: existing?.preparedPayload,
+        submitResult: existing?.submitResult,
+      };
+      ingested += 1;
+    }
+
+    store.agent = {
+      ...store.agent,
+      status: "idle",
+      currentAction: null,
+      lastExecutionAt: now,
+      jobsProcessed: store.agent.jobsProcessed + ingested,
+      lastError: errors.length ? errors.join("; ") : null,
+    };
+    store = appendActivity(store, {
+      level: ingested > 0 ? "success" : "warning",
+      category: "search",
+      message:
+        ingested > 0
+          ? `Encontradas ${ingested} vagas para “${query}”`
+          : `Nenhuma vaga encontrada para “${query}”. Tenta outras palavras.`,
+      details: `Fontes: ${providers.join(", ")}${errors.length ? ` · Avisos: ${errors.join("; ")}` : ""}`,
+    });
+    await writeStoreToDisk(store);
+    return { ingested, hiddenSenior, providers, errors, agent: store.agent };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "search_failed";
+    store = await readStoreFromDisk();
+    store.agent = { ...store.agent, status: "error", currentAction: null, lastError: message };
+    store = appendActivity(store, {
+      level: "error",
+      category: "search",
+      message: `Falha na pesquisa: ${message}`,
+    });
+    await writeStoreToDisk(store);
+    throw e;
+  }
 }
 
 async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -111,7 +218,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const minScore = Number(url.searchParams.get("minScore") || "0");
     const sort = url.searchParams.get("sort") || "relevance";
 
-    if (status) items = items.filter((i) => i.leadStatus === status);
+    items = items.filter((i) => (status ? i.leadStatus === status : i.leadStatus !== "dismissed"));
     if (location) {
       const loc = location.toLowerCase();
       items = items.filter((i) => (i.job.location || "").toLowerCase().includes(loc));
@@ -222,16 +329,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       ``,
       `Chamo-me ${profile.fullName} e candidato-me à vaga de ${item.job.title} na ${item.job.company}.`,
       `Sou licenciado em Informática de Gestão (IADE) com experiência na Sonant AI em agentes de IA, prompts, workflows, Metabase e SQL.`,
-      strengths ? `Competências relevantes: ${strengths}.` : "",
-      `Estou disponível em ${item.job.location ?? profile.location}.`,
+      ...(strengths ? [`Competências relevantes: ${strengths}.`] : []),
+      `Vivo em ${profile.location}.`,
       ``,
       `Com os melhores cumprimentos,`,
       profile.fullName,
       profile.email,
       profile.phone,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    ].join("\n");
 
     const payload = {
       jobId,
@@ -324,108 +429,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       send(res, 400, { error: "missing_query", message: "Escreve o que queres procurar." });
       return;
     }
-
-    let store = await readStoreFromDisk();
-    store.agent = {
-      ...store.agent,
-      status: "running",
-      lastStartedAt: new Date().toISOString(),
-      currentAction: `A pesquisar: ${query}`,
-      searchQuery: query,
-      searchLocation: location,
-      lastError: null,
-    };
-    store.searchConfig = {
-      ...store.searchConfig,
-      defaultQuery: query,
-      defaultLocation: location,
-    };
-    store = appendActivity(store, {
-      level: "info",
-      category: "search",
-      message: `Pesquisa iniciada: “${query}” em ${location}`,
-    });
-    await writeStoreToDisk(store);
-
     try {
-      const { jobs, providers, errors } = await fetchExternalJobs(query, location);
-      const { profile } = await loadCvProfile();
-      let ingested = 0;
-      const now = new Date().toISOString();
-
-      for (const job of jobs) {
-        const dup = findDuplicate(store, job);
-        if (dup && dup.jobId !== job.id) continue;
-        const { score, score100, breakdown } = scoreJobFit(job, profile);
-        // Web search keeps results visible — users decide what to dismiss.
-        const leadStatus: LeadStatus =
-          dup && dup.leadStatus !== "new" ? dup.leadStatus : "new";
-        const existing = store.queue.items[job.id] ?? dup;
-        store.queue.items[job.id] = {
-          jobId: job.id,
-          job: existing ? { ...existing.job, ...job, id: job.id } : job,
-          score,
-          score100,
-          breakdown,
-          status: existing?.status ?? "pending",
-          leadStatus:
-            existing && existing.leadStatus !== "new" ? existing.leadStatus : leadStatus,
-          queuedAt: existing?.queuedAt ?? now,
-          discoveredAt: existing?.discoveredAt ?? now,
-          decidedAt: existing?.decidedAt,
-          appliedAt: existing?.appliedAt ?? null,
-          notes: existing?.notes ?? null,
-          preparedPayload: existing?.preparedPayload,
-          submitResult: existing?.submitResult,
-        };
-        ingested += 1;
-      }
-
-      store.agent = {
-        ...store.agent,
-        status: "idle",
-        currentAction: null,
-        lastExecutionAt: now,
-        jobsProcessed: store.agent.jobsProcessed + ingested,
-        lastError: errors.length ? errors.join("; ") : null,
-      };
-      store = appendActivity(store, {
-        level: ingested > 0 ? "success" : "warning",
-        category: "search",
-        message:
-          ingested > 0
-            ? `Encontradas ${ingested} vagas para “${query}”`
-            : `Nenhuma vaga encontrada para “${query}”. Tenta outras palavras.`,
-        details: `Fontes: ${providers.join(", ") || "nenhuma"}${errors.length ? ` · Avisos: ${errors.join("; ")}` : ""}`,
-      });
-      await writeStoreToDisk(store);
-
-      const items = listLeadItems(store.queue).filter((i) => i.leadStatus !== "dismissed");
-      send(res, 200, {
-        ok: true,
-        query,
-        location,
-        ingested,
-        providers,
-        errors,
-        count: items.length,
-        items: items.slice(0, 40),
-        agent: store.agent,
-      });
+      send(res, 200, { ok: true, query, location, ...(await runLiveSearch(query, location)) });
     } catch (e) {
       const message = e instanceof Error ? e.message : "search_failed";
-      store.agent = {
-        ...store.agent,
-        status: "error",
-        currentAction: null,
-        lastError: message,
-      };
-      store = appendActivity(store, {
-        level: "error",
-        category: "search",
-        message: `Falha na pesquisa: ${message}`,
-      });
-      await writeStoreToDisk(store);
       send(res, 500, { error: "search_failed", message });
     }
     return;
@@ -440,73 +447,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     let store = await readStoreFromDisk();
     if (body.action === "start") {
       // Compat: "start" runs the same live search as /api/search
-      const query = store.searchConfig.defaultQuery;
-      const location = store.searchConfig.defaultLocation || "Portugal";
-      store.agent = {
-        ...store.agent,
-        status: "running",
-        lastStartedAt: new Date().toISOString(),
-        currentAction: `A pesquisar: ${query}`,
-        lastError: null,
-        searchQuery: query,
-        searchLocation: location,
-      };
-      await writeStoreToDisk(store);
       try {
-        const { jobs, providers, errors } = await fetchExternalJobs(query, location);
-        const { profile } = await loadCvProfile();
-        let ingested = 0;
-        const now = new Date().toISOString();
-        for (const job of jobs) {
-          const dup = findDuplicate(store, job);
-          if (dup && dup.jobId !== job.id) continue;
-          const { score, score100, breakdown } = scoreJobFit(job, profile);
-          const existing = store.queue.items[job.id] ?? dup;
-          store.queue.items[job.id] = {
-            jobId: job.id,
-            job: existing ? { ...existing.job, ...job, id: job.id } : job,
-            score,
-            score100,
-            breakdown,
-            status: existing?.status ?? "pending",
-            leadStatus: existing?.leadStatus ?? "new",
-            queuedAt: existing?.queuedAt ?? now,
-            discoveredAt: existing?.discoveredAt ?? now,
-            decidedAt: existing?.decidedAt,
-            appliedAt: existing?.appliedAt ?? null,
-            notes: existing?.notes ?? null,
-            preparedPayload: existing?.preparedPayload,
-            submitResult: existing?.submitResult,
-          };
-          ingested += 1;
-        }
-        store.agent = {
-          ...store.agent,
-          status: "idle",
-          currentAction: null,
-          lastExecutionAt: now,
-          jobsProcessed: store.agent.jobsProcessed + ingested,
-          lastError: errors.length ? errors.join("; ") : null,
-        };
-        store = appendActivity(store, {
-          level: ingested > 0 ? "success" : "warning",
-          category: "search",
-          message:
-            ingested > 0
-              ? `Encontradas ${ingested} vagas para “${query}”`
-              : `Nenhuma vaga encontrada para “${query}”.`,
-          details: `Fontes: ${providers.join(", ")}`,
-        });
-        await writeStoreToDisk(store);
-        send(res, 200, {
-          agent: store.agent,
-          searchConfig: store.searchConfig,
-          ingested,
-        });
+        const { ingested } = await runLiveSearch(
+          store.searchConfig.defaultQuery,
+          store.searchConfig.defaultLocation || "Portugal",
+        );
+        store = await readStoreFromDisk();
+        send(res, 200, { agent: store.agent, searchConfig: store.searchConfig, ingested });
       } catch (e) {
         const message = e instanceof Error ? e.message : "search_failed";
-        store.agent = { ...store.agent, status: "error", lastError: message, currentAction: null };
-        await writeStoreToDisk(store);
         send(res, 500, { error: "search_failed", message });
       }
       return;

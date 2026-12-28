@@ -223,10 +223,9 @@ export const api = {
       query: string;
       location: string;
       ingested: number;
+      hiddenSenior: number;
       providers: string[];
       errors: string[];
-      count: number;
-      items: LeadItem[];
       agent: AgentStatus;
     }>("/api/search", { method: "POST", body: JSON.stringify(body) }),
   agentControl: (body: {
@@ -265,4 +264,37 @@ export function formatDate(value?: string | null): string {
     month: "short",
     year: "numeric",
   });
+}
+
+const LABELS: Record<string, string> = {
+  new: "Nova",
+  saved: "Guardada",
+  to_apply: "Para candidatar",
+  applied: "Candidatado",
+  interview: "Entrevista",
+  rejected: "Rejeitada",
+  offer: "Oferta",
+  dismissed: "Ignorada",
+  apply: "Boa opção",
+  consider: "A considerar",
+  skip: "Pouco adequada",
+  remote: "Remoto",
+  hybrid: "Híbrido",
+  onsite: "Presencial",
+  internship: "Estágio",
+  traineeship: "Trainee",
+  graduate: "Graduate",
+  junior: "Júnior",
+  entry: "Entrada",
+  mid: "Intermédio",
+  senior: "Sénior",
+  lead: "Sénior",
+  full_time: "Tempo inteiro",
+  part_time: "Part-time",
+  contract: "Contrato",
+};
+
+/** Portuguese label for a stored code; codes without one ("unknown") read as not stated. */
+export function labelOf(code?: string | null): string {
+  return (code && LABELS[code]) || "Não indicado";
 }

@@ -46,6 +46,12 @@ function normalizeText(text: string): string {
     .replace(/[^a-z0-9+#.\s-]/g, " ");
 }
 
+function plainWords(text: string): string {
+  return normalizeText(text)
+    .replace(/[^a-z0-9+#]+/g, " ")
+    .trim();
+}
+
 function tokenize(text: string): string[] {
   return normalizeText(text)
     .split(/\s+/)
@@ -53,12 +59,13 @@ function tokenize(text: string): string[] {
 }
 
 function includesAny(haystack: string, needles: string[]): string[] {
-  const h = normalizeText(haystack);
+  // Whole words only: "AI" must not match "maintain".
+  const h = ` ${plainWords(haystack)} `;
   const hits: string[] = [];
   for (const needle of needles) {
-    const n = normalizeText(needle).trim();
+    const n = plainWords(needle);
     if (n.length < 2) continue;
-    if (h.includes(n)) hits.push(needle);
+    if (h.includes(` ${n} `)) hits.push(needle);
   }
   return hits;
 }
@@ -94,22 +101,108 @@ function skillCatalog(profile: CvProfile): string[] {
   ]);
 }
 
-function inferSeniority(jobText: string, explicit?: SeniorityLevel): SeniorityLevel {
-  if (explicit && explicit !== "unknown") return explicit;
-  const t = normalizeText(jobText);
-  if (
-    /estagio|internship|trainee|traineeship|recem formado|graduate programme|graduate program|programa de graduados/.test(
-      t,
-    )
-  ) {
+/** Years of experience the ad asks for, or null when it does not say. */
+function requiredYears(description: string): number | null {
+  const t = normalizeText(description).replace(/\s+/g, " ");
+  const years: number[] = [];
+  const patterns = [
+    /(\d{1,2})\s?\+?(?:\s?(?:-|a|to|ou|or)\s?\d{1,2})?\s?\+?\s?(?:years|anos)\b.{0,40}?experi/g,
+    /experi\w* .{0,40}?(\d{1,2})\s?\+?(?:\s?(?:-|a|to|ou|or)\s?\d{1,2})?\s?\+?\s?(?:years|anos)\b/g,
+  ];
+  for (const pattern of patterns) {
+    for (const m of t.matchAll(pattern)) {
+      const n = Number(m[1]);
+      // Larger numbers describe the company's history, not the candidate.
+      if (n <= 12) years.push(n);
+    }
+  }
+  return years.length ? Math.max(...years) : null;
+}
+
+/** The title decides; the description is only used when the title says nothing. */
+export function inferSeniority(job: {
+  title: string;
+  description?: string;
+  seniority?: SeniorityLevel;
+}): SeniorityLevel {
+  const title = plainWords(job.title);
+  const seniorTitle =
+    /\b(senior|sr|lead|leader|principal|staff|head|director|diretor|diretora|architect|arquiteto|arquiteta|expert|chief|vp|engineering manager)\b/.test(
+      title,
+    );
+  if (/\b(intern|internship|estagio|estagios|estagiario|estagiaria|trainee|traineeship|graduate|graduates|early career)\b/.test(title)) {
     return "internship";
   }
-  if (/junior|júnior|entry.?level|associado|associate/.test(t)) return "junior";
-  if (/mid.?level|pleno|intermedio/.test(t)) return "mid";
-  if (/senior|sénior|lead|principal|staff|diretor|director|head of/.test(t)) {
-    return "senior";
+  if (/\b(junior|jr|entry level)\b/.test(title)) return seniorTitle ? "mid" : "junior";
+  if (seniorTitle) return "senior";
+  if (/\b(mid|mid level|pleno|intermedio|intermediate|manager|coordenador|coordenadora)\b/.test(title)) {
+    return "mid";
+  }
+  if (job.seniority && job.seniority !== "unknown") return job.seniority;
+
+  const description = job.description ?? "";
+  const years = requiredYears(description);
+  if (years !== null) return years >= 5 ? "senior" : years >= 3 ? "mid" : "junior";
+  if (
+    /\b(recem licenciad\w+|recem formad\w+|recent graduate|recently graduated|estagio profissional|estagio curricular|entry level|sem experiencia)\b/.test(
+      plainWords(description),
+    )
+  ) {
+    return "junior";
   }
   return "unknown";
+}
+
+const LANGUAGES: [profileName: string, pattern: string][] = [
+  ["French", "french|frances|francesa|francais"],
+  ["German", "german|alemao|alema|deutsch"],
+  ["Italian", "italian|italiano|italiana"],
+  ["Dutch", "dutch|holandes|neerlandes"],
+  ["Spanish", "spanish|espanhol|espanhola"],
+  ["Swedish", "swedish|sueco"],
+  ["Danish", "danish|dinamarques"],
+  ["Norwegian", "norwegian|noruegues"],
+  ["Finnish", "finnish|finlandes"],
+  ["Polish", "polish|polaco"],
+  ["Czech", "czech|checo"],
+  ["Hebrew", "hebrew|hebraico"],
+];
+
+/** Languages the ad clearly requires and the profile does not list. */
+function missingLanguages(job: JobListing, profile: CvProfile): string[] {
+  const known = (profile.skills.languages ?? []).map((l) => normalizeText(l.name));
+  const title = plainWords(job.title);
+  const description = plainWords(job.description ?? "");
+  return LANGUAGES.filter(([name, pattern]) => {
+    if (known.includes(name.toLowerCase()) || known.some((k) => pattern.split("|").includes(k))) {
+      return false;
+    }
+    return (
+      new RegExp(`\\b(${pattern})\\b`).test(title) ||
+      new RegExp(`\\b(fluent|fluente|fluency|native|nativo|proficient)( in| em)? (${pattern})\\b`).test(description)
+    );
+  }).map(([name]) => name);
+}
+
+const GENERIC_INTEREST_WORDS = new Set([
+  "and", "or", "e", "roles", "role", "oriented", "technology", "estagio", "internship",
+  "trainee", "graduate", "junior",
+]);
+
+/** Career interests named in the title, matched by word stem ("Business Analysis" ~ "Business Analyst"). */
+function interestsInTitle(title: string, interests: string[]): string[] {
+  const text = ` ${plainWords(title)} `
+    .replace(/ (ia|ml|llm|genai|agentic|artificial intelligence|inteligencia artificial|machine learning)(?= )/g, " ai")
+    .replace(/ dados(?= )/g, " data");
+  const titleStems = new Set(text.trim().split(/\s+/).map((w) => w.slice(0, 5)));
+  const hits: string[] = [];
+  for (const interest of interests.flatMap((i) => i.split(/&|,|\//))) {
+    const terms = (/artificial intelligence/i.test(interest) ? "ai" : plainWords(interest))
+      .split(" ")
+      .filter((w) => w && !GENERIC_INTEREST_WORDS.has(w));
+    if (terms.length && terms.every((w) => titleStems.has(w.slice(0, 5)))) hits.push(interest.trim());
+  }
+  return unique(hits);
 }
 
 function inferArrangement(
@@ -142,7 +235,7 @@ function extractRequirementBuckets(description: string): {
     );
 
   const skillLike =
-    /python|sql|power\s*bi|metabase|javascript|typescript|java|excel|tableau|looker|spark|airflow|aws|azure|gcp|react|node|firebase|git|docker|kubernetes|tableau|r\b|power query|etl|dbt|prompt|agent|automation|workflow|business intelligence|data analysis|analise de dados|análise de dados|machine learning|llm|consulting|product management|business analysis/gi;
+    /\b(?:python|sql|power\s*bi|metabase|javascript|typescript|java|excel|tableau|looker|spark|airflow|aws|azure|gcp|react|node|firebase|git|docker|kubernetes|tableau|power query|etl|dbt|prompt|agents?|automation|workflow|business intelligence|data analysis|analise de dados|análise de dados|machine learning|llm|consulting|product management|business analysis)\b/gi;
 
   const preferredHits = preferredSection
     ? Array.from(preferredSection[1].matchAll(skillLike)).map((m) => m[0])
@@ -218,10 +311,11 @@ export function scoreJobFit(
 
   const matchingSkills = includesAny(jobText, skills);
   const skillCovers = (req: string): boolean => {
-    const n = normalizeText(req);
-    return matchingSkills.some(
-      (s) => n.includes(normalizeText(s)) || normalizeText(s).includes(n),
-    );
+    const n = ` ${plainWords(req)} `;
+    return skills.some((skill) => {
+      const s = ` ${plainWords(skill)} `;
+      return n.includes(s) || s.includes(n) || s.includes(`${n.trimEnd()}s `);
+    });
   };
   const missingMand = buckets.mandatory.filter((req) => !skillCovers(req));
   const missingPref = buckets.preferred.filter((req) => !skillCovers(req));
@@ -253,7 +347,7 @@ export function scoreJobFit(
       : "Nice-to-have cobertos ou não listados.",
   ];
   // --- Experience & seniority (20%) ---
-  const seniority = inferSeniority(jobText, job.seniority);
+  const seniority = inferSeniority(job);
   const preferredSeniority = profile.preferences?.seniorityLevels ?? [
     "internship",
     "entry",
@@ -295,11 +389,22 @@ export function scoreJobFit(
     ...(profile.preferences?.targetKeywords ?? []),
   ]);
   const avoidHits = includesAny(jobText, profile.preferences?.avoidKeywords ?? []);
-  let interestScore = interests.length
-    ? clamp(40 + interestHits.length * 15)
-    : 55;
+  // A field named in the title says what the job is; in the description it is often filler.
+  const titleHits = interestsInTitle(job.title, [
+    ...interests,
+    ...(profile.preferences?.targetKeywords ?? []),
+  ]);
+  let interestScore = 55;
+  if (interests.length) {
+    if (titleHits.length >= 2) interestScore = 98;
+    else if (titleHits.length === 1) interestScore = 82;
+    else interestScore = Math.min(45, 20 + interestHits.length * 8);
+  }
   if (avoidHits.length) interestScore = clamp(interestScore - avoidHits.length * 20);
   const interestNotes = [
+    titleHits.length
+      ? `Área da vaga coincide com os teus interesses: ${titleHits.join(", ")}`
+      : "O título da vaga não é das tuas áreas de interesse.",
     interestHits.length
       ? `Interesses de carreira presentes: ${interestHits.join(", ")}`
       : "Pouca sobreposição explícita com interesses de carreira.",
@@ -313,7 +418,6 @@ export function scoreJobFit(
   const preferredLocs = profile.preferences?.preferredLocations ?? ["Lisboa", "Lisbon"];
   const locHits = includesAny(locationText, [
     ...preferredLocs,
-    "Portugal",
     "Lisboa",
     "Lisbon",
     "Oeiras",
@@ -431,8 +535,21 @@ export function scoreJobFit(
     ),
   ];
 
+  const missingLangs = missingLanguages(job, profile);
+  // Deal-breakers cap the total, so a good skill overlap cannot hide them.
+  const caps = [100];
+  if (seniority === "senior" || seniority === "lead") caps.push(40);
+  if (seniority === "mid") caps.push(62);
+  // Ads that never state a level must not outrank real junior roles and internships.
+  if (seniority === "unknown") caps.push(70);
+  if (interests.length && titleHits.length === 0) caps.push(55);
+  if (missingLangs.length) caps.push(40);
+  const entryLevelInField =
+    titleHits.length > 0 &&
+    (seniority === "internship" || seniority === "entry" || seniority === "junior");
+  const weighted = dimensions.reduce((acc, d) => acc + d.score * d.weight, 0);
   const score100 = clamp(
-    Math.round(dimensions.reduce((acc, d) => acc + d.score * d.weight, 0)),
+    Math.min(...caps, Math.round(weighted + (entryLevelInField ? 8 : 0))),
   );
 
   const strengths: string[] = [];
@@ -461,6 +578,9 @@ export function scoreJobFit(
     weaknesses.push(
       `Qualificações preferenciais em falta (não bloqueantes): ${missingPref.slice(0, 5).join(", ")}.`,
     );
+  }
+  if (missingLangs.length) {
+    concerns.push(`Pede uma língua que não está no teu perfil: ${missingLangs.join(", ")}.`);
   }
   if (seniority === "mid") {
     concerns.push("Pode esperar mais anos de experiência do que o perfil actual.");

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { JobListing, WorkArrangement } from "./types.js";
+import { inferSeniority } from "./scoring.js";
+import type { EmploymentType, JobListing, WorkArrangement } from "./types.js";
 
 export type ExternalJobHit = JobListing & { provider: string };
 
@@ -44,6 +45,7 @@ const SYNONYMS: Record<string, string[]> = {
   consultora: ["consultant"],
   gestor: ["manager"],
   gestora: ["manager"],
+  informatica: ["it", "software"],
   produto: ["product"],
   negocio: ["business"],
   automacao: ["automation"],
@@ -73,6 +75,9 @@ export function matchesQuery(text: string, query: string): boolean {
   return terms.some((t) => [t, ...(SYNONYMS[t] ?? [])].some((w) => hay.has(w)));
 }
 
+const GREATER_LISBON =
+  /\b(lisboa|lisbon|oeiras|cascais|amadora|sintra|loures|odivelas|almada|alfragide|carnaxide)\b/;
+
 export function matchesLocation(
   jobLocation: string,
   isRemote: boolean,
@@ -87,7 +92,7 @@ export function matchesLocation(
   if (loc === "remote" || loc === "remoto") return remoteOk;
   if (remoteOk) return true;
   if (!loc || loc === "portugal") return /\b(portugal|lisboa|lisbon|porto|braga)\b/.test(hay);
-  if (/\b(lisboa|lisbon)\b/.test(loc)) return /\b(lisboa|lisbon)\b/.test(hay);
+  if (/\b(lisboa|lisbon)\b/.test(loc)) return GREATER_LISBON.test(hay);
   return hay.includes(loc);
 }
 
@@ -100,8 +105,22 @@ async function getJson<T>(url: URL | string): Promise<T> {
   return (await res.json()) as T;
 }
 
+function decodeCodePoint(n: number): string {
+  return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : " ";
+}
+
 function stripHtml(html: string): string {
-  return html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return html
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#xa0;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, n: string) => decodeCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n: string) => decodeCodePoint(Number(n)))
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 async function fetchRemotive(query: string, location: string): Promise<ExternalJobHit[]> {
@@ -341,6 +360,172 @@ async function fetchLandingJobs(query: string, location: string): Promise<Extern
   return out;
 }
 
+/** Employers with many tech roles in Portugal that publish through SmartRecruiters' public API. */
+const SMARTRECRUITERS_COMPANIES = [
+  { id: "BoschGroup", name: "Bosch" },
+  { id: "Devoteam", name: "Devoteam" },
+  { id: "Inetum2", name: "Inetum" },
+  { id: "NielsenIQ", name: "NielsenIQ" },
+];
+const SMARTRECRUITERS_MAX_DETAILS = 60;
+
+type SmartPosting = {
+  id: string;
+  name: string;
+  releasedDate?: string;
+  location?: { city?: string; remote?: boolean; hybrid?: boolean };
+  typeOfEmployment?: { id?: string; label?: string };
+  experienceLevel?: { id?: string };
+};
+
+async function fetchSmartRecruiters(query: string, location: string): Promise<ExternalJobHit[]> {
+  const lists = await Promise.allSettled(
+    SMARTRECRUITERS_COMPANIES.map(async (company) => {
+      const base = `https://api.smartrecruiters.com/v1/companies/${company.id}/postings`;
+      const page = (offset: number) =>
+        getJson<{ totalFound: number; content: SmartPosting[] }>(
+          `${base}?country=pt&limit=100&offset=${offset}`,
+        );
+      const first = await page(0);
+      const offsets: number[] = [];
+      for (let o = 100; o < Math.min(first.totalFound, 600); o += 100) offsets.push(o);
+      const rest = await Promise.all(offsets.map(page));
+      return [first, ...rest].flatMap((r) => r.content.map((posting) => ({ company, posting })));
+    }),
+  );
+  const ok = lists.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (ok.length === 0) throw new Error("sem resposta");
+
+  const rank = { internship: 0, entry: 0, junior: 0, unknown: 1, mid: 2, senior: 3, lead: 3 };
+  const hits = ok
+    .flat()
+    .filter(({ posting }) => matchesQuery(posting.name, query))
+    .filter(({ posting }) =>
+      matchesLocation(
+        `${posting.location?.city ?? ""}, Portugal`,
+        Boolean(posting.location?.remote),
+        location,
+      ),
+    )
+    .map(({ company, posting }) => {
+      const isInternship =
+        posting.experienceLevel?.id === "internship" || posting.typeOfEmployment?.id === "intern";
+      const seniority = inferSeniority({
+        title: posting.name,
+        seniority: isInternship ? "internship" : "unknown",
+      });
+      return { company, posting, seniority };
+    })
+    // Only some ads get their full text fetched, so start with the junior ones.
+    .sort((a, b) => rank[a.seniority] - rank[b.seniority]);
+
+  const details = new Map<string, { postingUrl?: string; description?: string }>();
+  const queue = hits.slice(0, SMARTRECRUITERS_MAX_DETAILS);
+  const worker = async () => {
+    for (let hit = queue.shift(); hit; hit = queue.shift()) {
+      try {
+        const d = await getJson<{
+          postingUrl?: string;
+          jobAd?: { sections?: Record<string, { title?: string; text?: string } | undefined> };
+        }>(
+          `https://api.smartrecruiters.com/v1/companies/${hit.company.id}/postings/${hit.posting.id}`,
+        );
+        const sections = d.jobAd?.sections ?? {};
+        const description = [
+          sections.jobDescription?.text,
+          sections.qualifications?.text && `Requirements: ${sections.qualifications.text}`,
+          sections.additionalInformation?.text,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        details.set(hit.posting.id, { postingUrl: d.postingUrl, description });
+      } catch {
+        // The listing is still useful without its full text.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+
+  return hits.map(({ company, posting, seniority }) => {
+    const url =
+      details.get(posting.id)?.postingUrl ??
+      `https://jobs.smartrecruiters.com/${company.id}/${posting.id}`;
+    const description = details.get(posting.id)?.description;
+    return {
+      id: stableId(["smartrecruiters", posting.id]),
+      provider: "smartrecruiters",
+      title: posting.name.trim(),
+      company: company.name,
+      location: posting.location?.city ? `${posting.location.city}, Portugal` : "Portugal",
+      source: `${company.name} (site oficial)`,
+      url,
+      description: description ? stripHtml(description).slice(0, 4000) : undefined,
+      postedAt: posting.releasedDate || null,
+      workArrangement: posting.location?.remote
+        ? "remote"
+        : posting.location?.hybrid
+          ? "hybrid"
+          : "unknown",
+      employmentType: posting.typeOfEmployment?.id === "part-time" ? "part_time" : "full_time",
+      seniority,
+      category: null,
+      active: true,
+      urlVerified: true,
+    } satisfies ExternalJobHit;
+  });
+}
+
+/** Net-Empregos publishes its latest ~1000 ads as a public RSS feed. */
+async function fetchNetEmpregos(query: string, location: string): Promise<ExternalJobHit[]> {
+  const res = await fetch("https://www.net-empregos.com/rss.asp", {
+    headers: { "User-Agent": "AI-Job-Search/1.0" },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const xml = new TextDecoder("windows-1252").decode(await res.arrayBuffer());
+  const out: ExternalJobHit[] = [];
+  for (const [, item] of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const tag = (name: string) =>
+      new RegExp(`<${name}>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</${name}>`).exec(item)?.[1].trim() ?? "";
+    const html = tag("description").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const field = (label: string) =>
+      stripHtml(new RegExp(`<b>${label}: </b>([^<]*)`).exec(html)?.[1] ?? "");
+    const title = stripHtml(tag("title"));
+    const url = tag("link");
+    if (!title || !url.startsWith("https://www.net-empregos.com/")) continue;
+    const category = field("Categoria");
+    // Outside IT, "base de dados" in a title means a recruiting pool, not a data job.
+    const matchTitle = /inform[aá]tica/i.test(category)
+      ? `${title} informatica`
+      : title.replace(/base de dados/gi, "");
+    if (!matchesQuery(matchTitle, query)) continue;
+    const jobLocation = `${field("Zona")}, Portugal`.replace(/^, /, "");
+    if (!matchesLocation(jobLocation, false, location)) continue;
+    const description = stripHtml(
+      (html.split(/<b>Descri[^<]*<\/b>/)[1] ?? "").split(/<a target/)[0],
+    );
+    const published = new Date(tag("pubDate"));
+    out.push({
+      id: stableId(["netempregos", url]),
+      provider: "net-empregos",
+      title,
+      company: stripHtml(tag("dc:creator")) || "Empresa não indicada",
+      location: jobLocation,
+      source: "Net-Empregos",
+      url,
+      description: description || undefined,
+      postedAt: Number.isNaN(published.getTime()) ? null : published.toISOString(),
+      workArrangement: "unknown",
+      employmentType: "unknown",
+      seniority: "unknown",
+      category: category || null,
+      active: true,
+      urlVerified: true,
+    });
+  }
+  return out;
+}
+
 /** Live job search from public feeds (no API key). Attribution via source + job URL. */
 export async function fetchExternalJobs(
   query: string,
@@ -349,13 +534,15 @@ export async function fetchExternalJobs(
   const errors: string[] = [];
   const providers: string[] = [];
   const settled = await Promise.allSettled([
+    fetchSmartRecruiters(query, location),
+    fetchNetEmpregos(query, location),
     fetchLandingJobs(query, location),
     fetchRemotive(query, location),
     fetchArbeitnow(query, location),
     fetchJobicy(query, location),
   ]);
   const jobs: ExternalJobHit[] = [];
-  const names = ["landing.jobs", "remotive", "arbeitnow", "jobicy"];
+  const names = ["Bosch/Devoteam/Inetum/NielsenIQ", "Net-Empregos", "Landing.jobs", "Remotive", "Arbeitnow", "Jobicy"];
   settled.forEach((result, i) => {
     if (result.status === "fulfilled") {
       providers.push(names[i]);
@@ -368,10 +555,13 @@ export async function fetchExternalJobs(
   const seen = new Set<string>();
   const deduped: ExternalJobHit[] = [];
   for (const job of jobs) {
-    const key = `${job.company}|${job.title}`.toLowerCase();
+    const key = `${job.company}|${job.title}|${job.location}`.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    deduped.push(job);
+    const seniority = inferSeniority(job);
+    const employmentType: EmploymentType =
+      seniority === "internship" ? "internship" : (job.employmentType ?? "unknown");
+    deduped.push({ ...job, seniority, employmentType });
   }
-  return { jobs: deduped.slice(0, 50), providers, errors };
+  return { jobs: deduped, providers, errors };
 }

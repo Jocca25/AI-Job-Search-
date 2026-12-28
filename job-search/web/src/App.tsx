@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { JobDrawer } from "./components/JobDrawer";
+import { ListInput } from "./components/ListInput";
 import { RecBadge, ScorePill } from "./components/ScorePill";
 import {
   api,
   formatDate,
+  labelOf,
   scoreOf,
   type ActivityEvent,
   type AgentStatus,
@@ -37,10 +39,23 @@ const TRACKER_COLS: { id: LeadStatus; label: string }[] = [
   { id: "offer", label: "Oferta" },
 ];
 
+const NO_FILTERS = {
+  q: "",
+  status: "",
+  location: "",
+  employmentType: "",
+  seniority: "",
+  minScore: "",
+  sort: "relevance",
+};
+
 export default function App() {
   const [section, setSection] = useState<Section>("dashboard");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Sections that already have data stay on screen while they reload.
+  const [loaded, setLoaded] = useState<ReadonlySet<Section>>(new Set());
+  const [profileVersion, setProfileVersion] = useState(0);
   const [busy, setBusy] = useState(false);
 
   const [stats, setStats] = useState<Awaited<ReturnType<typeof api.dashboard>>["stats"] | null>(null);
@@ -54,18 +69,10 @@ export default function App() {
   const [profile, setProfile] = useState<CvProfile | null>(null);
   const [pdfExists, setPdfExists] = useState(false);
 
-  const [filters, setFilters] = useState({
-    q: "",
-    status: "",
-    location: "",
-    employmentType: "",
-    seniority: "",
-    minScore: "",
-    sort: "relevance",
-  });
+  const [filters, setFilters] = useState(NO_FILTERS);
   // What is typed in the toolbar; only reaches `filters` (and reloads) on submit.
   const [draftFilters, setDraftFilters] = useState(filters);
-  const [searchQuery, setSearchQuery] = useState("estágio junior data AI");
+  const [searchQuery, setSearchQuery] = useState("estágio junior dados AI business analyst");
   const [searchLocation, setSearchLocation] = useState("Lisboa");
   const [searchHint, setSearchHint] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
@@ -76,7 +83,9 @@ export default function App() {
     setAgent(data.agent);
   }, []);
 
+  const leadsRequest = useRef(0);
   const loadLeads = useCallback(async () => {
+    const id = ++leadsRequest.current;
     const data = await api.leads({
       q: filters.q || undefined,
       status: filters.status || undefined,
@@ -86,7 +95,8 @@ export default function App() {
       minScore: filters.minScore || undefined,
       sort: filters.sort,
     });
-    setLeads(data.items);
+    // Ignore a slow answer to filters that have changed since.
+    if (id === leadsRequest.current) setLeads(data.items);
   }, [filters]);
 
   const applyFilters = (change: Partial<typeof filters> = {}) => {
@@ -113,6 +123,7 @@ export default function App() {
     const data = await api.profile();
     setProfile(data.profile);
     setPdfExists(data.pdfExists);
+    setProfileVersion((v) => v + 1);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -128,6 +139,7 @@ export default function App() {
       setError(e instanceof Error ? e.message : "Falha ao carregar dados");
     } finally {
       setLoading(false);
+      setLoaded((prev) => (prev.has(section) ? prev : new Set(prev).add(section)));
     }
   }, [section, loadDashboard, loadLeads, loadTracker, loadActivity, loadProfile]);
 
@@ -135,6 +147,8 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
+  const ready = loaded.has(section);
+  const closeLead = useCallback(() => setSelected(null), []);
   const openLead = (item: LeadItem) => setSelected(item);
 
   const updateStatus = async (jobId: string, leadStatus: LeadStatus) => {
@@ -142,7 +156,8 @@ export default function App() {
     setError(null);
     try {
       const { item } = await api.patchLead(jobId, { leadStatus });
-      setSelected(item);
+      // Dragging a card must not open it, and an ignored job leaves the screen.
+      setSelected((open) => (open?.jobId === jobId && leadStatus !== "dismissed" ? item : null));
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Falha ao actualizar estado");
@@ -178,14 +193,21 @@ export default function App() {
     try {
       const data = await api.search({ query: q, location: searchLocation.trim() || "Portugal" });
       setAgent(data.agent);
-      setLeads(data.items);
+      const hidden = data.hiddenSenior
+        ? ` Escondemos ${data.hiddenSenior} para pessoas com muita experiência.`
+        : "";
+      const failed = data.errors.length ? ` Sites que não responderam: ${data.errors.join("; ")}.` : "";
       setSearchHint(
-        data.ingested > 0
-          ? `Encontrámos ${data.ingested} vagas. Fontes: ${data.providers.join(", ") || "—"}.`
-          : "Não encontramos vagas com estes termos. Experimenta outras palavras (ex.: junior, estágio, analyst).",
+        (data.ingested > 0
+          ? `Encontrámos ${data.ingested} vagas, das mais para as menos ligadas ao teu perfil.`
+          : "Não encontrámos vagas com estes termos. Experimenta outras palavras ou escreve “Portugal” na localização.") +
+          hidden +
+          failed,
       );
+      // New object, so the results reload even when the filters were already empty.
+      setDraftFilters(NO_FILTERS);
+      setFilters({ ...NO_FILTERS });
       setSection("leads");
-      await loadDashboard();
     } catch (e) {
       setError(e instanceof Error ? e.message : "A pesquisa falhou. Tenta outra vez.");
     } finally {
@@ -264,7 +286,7 @@ export default function App() {
         <div className="sidebar-footer">
           <div>
             <span className={`status-dot ${agent?.status || "idle"}`} />
-            {searching || agent?.status === "running"
+            {searching
               ? "A pesquisar vagas…"
               : `${stats?.totalJobs ?? agent?.jobsProcessed ?? 0} vagas no site`}
           </div>
@@ -288,9 +310,9 @@ export default function App() {
         </div>
 
         {error ? <div className="error-banner">{error}</div> : null}
-        {loading ? <div className="loading">A carregar…</div> : null}
+        {loading && !ready ? <div className="loading">A carregar…</div> : null}
 
-        {!loading && section === "dashboard" ? (
+        {ready && section === "dashboard" ? (
           <>
             <section className="panel search-hero">
               <h2>O que estás a procurar?</h2>
@@ -384,8 +406,9 @@ export default function App() {
           </>
         ) : null}
 
-        {!loading && section === "leads" ? (
+        {ready && section === "leads" ? (
           <>
+            {searchHint ? <p className="search-hint results-hint">{searchHint}</p> : null}
             <form
               className="toolbar"
               onSubmit={(e) => {
@@ -422,21 +445,19 @@ export default function App() {
               >
                 <option value="">Tipo de contrato</option>
                 <option value="internship">Estágio</option>
-                <option value="traineeship">Trainee</option>
-                <option value="graduate">Graduate</option>
-                <option value="junior">Junior</option>
-                <option value="full_time">Full-time</option>
+                <option value="full_time">Tempo inteiro</option>
+                <option value="part_time">Part-time</option>
               </select>
               <select
                 value={draftFilters.seniority}
                 onChange={(e) => applyFilters({ seniority: e.target.value })}
               >
                 <option value="">Senioridade</option>
-                <option value="internship">Internship</option>
-                <option value="entry">Entry</option>
-                <option value="junior">Junior</option>
-                <option value="mid">Mid</option>
-                <option value="senior">Senior</option>
+                <option value="internship">Estágio</option>
+                <option value="junior">Júnior</option>
+                <option value="mid">Intermédio</option>
+                <option value="senior">Sénior</option>
+                <option value="unknown">Não indicado</option>
               </select>
               <input
                 type="number"
@@ -452,8 +473,7 @@ export default function App() {
                 onChange={(e) => applyFilters({ sort: e.target.value })}
               >
                 <option value="relevance">Relevância</option>
-                <option value="score">Match score</option>
-                <option value="date">Data descoberta</option>
+                                <option value="date">Data descoberta</option>
               </select>
               <button type="submit" className="btn btn-primary">
                 Filtrar
@@ -477,11 +497,10 @@ export default function App() {
                     <tr>
                       <th>Vaga</th>
                       <th>Local / regime</th>
-                      <th>Tipo</th>
+                      <th>Nível</th>
                       <th>Salário</th>
                       <th>Fonte</th>
-                      <th>Descoberta</th>
-                      <th>Deadline</th>
+                      <th>Prazo</th>
                       <th>Score</th>
                       <th>Estado</th>
                       <th>Link</th>
@@ -496,18 +515,17 @@ export default function App() {
                         </td>
                         <td>
                           {item.job.location || "Indisponível"}
-                          <div className="dim">{item.job.workArrangement || "n/d"}</div>
+                          <div className="dim">{labelOf(item.job.workArrangement)}</div>
                         </td>
-                        <td>{item.job.employmentType || "n/d"}</td>
-                        <td>{item.job.salary || "Indisponível"}</td>
+                        <td>{labelOf(item.job.seniority)}</td>
+                        <td>{item.job.salary || "—"}</td>
                         <td>{item.job.source}</td>
-                        <td>{formatDate(item.discoveredAt)}</td>
-                        <td>{item.job.deadline || "Indisponível"}</td>
+                        <td>{item.job.deadline ? formatDate(item.job.deadline) : "—"}</td>
                         <td>
                           <ScorePill item={item} />
                         </td>
                         <td>
-                          <span className="badge">{item.leadStatus.replace("_", " ")}</span>
+                          <span className="badge">{labelOf(item.leadStatus)}</span>
                         </td>
                         <td>
                           <a
@@ -528,7 +546,7 @@ export default function App() {
           </>
         ) : null}
 
-        {!loading && section === "tracker" ? (
+        {ready && section === "tracker" ? (
           <div className="kanban">
             {TRACKER_COLS.map((col) => (
               <div
@@ -568,7 +586,7 @@ export default function App() {
           </div>
         ) : null}
 
-        {!loading && section === "activity" ? (
+        {ready && section === "activity" ? (
           <div className="panel-grid">
             <section className="panel">
               <h2>Estado do agente</h2>
@@ -718,7 +736,7 @@ export default function App() {
           </div>
         ) : null}
 
-        {!loading && section === "profile" && profile ? (
+        {ready && section === "profile" && profile ? (
           <section className="panel">
             <div className="header-actions" style={{ marginBottom: "1rem" }}>
               <button className="btn btn-primary" disabled={busy} onClick={() => void saveProfile()}>
@@ -766,108 +784,65 @@ export default function App() {
               />
             </div>
             <div className="field">
-              <label>Interesses de carreira (vírgulas)</label>
-              <input
-                value={profile.preferences.interests.join(", ")}
-                onChange={(e) =>
-                  setProfile({
-                    ...profile,
-                    preferences: {
-                      ...profile.preferences,
-                      interests: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
+              <label htmlFor="p-interests">Interesses de carreira (vírgulas)</label>
+              <ListInput
+                key={profileVersion}
+                id="p-interests"
+                value={profile.preferences.interests}
+                onChange={(items) => setProfile({ ...profile, preferences: { ...profile.preferences, interests: items } })}
               />
             </div>
             <div className="field">
-              <label>Localizações preferidas (vírgulas)</label>
-              <input
-                value={profile.preferences.preferredLocations.join(", ")}
-                onChange={(e) =>
-                  setProfile({
-                    ...profile,
-                    preferences: {
-                      ...profile.preferences,
-                      preferredLocations: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
+              <label htmlFor="p-locations">Localizações preferidas (vírgulas)</label>
+              <ListInput
+                key={profileVersion}
+                id="p-locations"
+                value={profile.preferences.preferredLocations}
+                onChange={(items) => setProfile({ ...profile, preferences: { ...profile.preferences, preferredLocations: items } })}
               />
             </div>
             <div className="form-grid">
               <div className="field">
-                <label>Skills dados/BI</label>
-                <input
-                  value={(profile.skills.dataBi || []).join(", ")}
-                  onChange={(e) =>
-                    setProfile({
-                      ...profile,
-                      skills: {
-                        ...profile.skills,
-                        dataBi: e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      },
-                    })
-                  }
+                <label htmlFor="p-data">Skills dados/BI</label>
+                <ListInput
+                  key={profileVersion}
+                  id="p-data"
+                  value={profile.skills.dataBi || []}
+                  onChange={(items) => setProfile({ ...profile, skills: { ...profile.skills, dataBi: items } })}
                 />
               </div>
               <div className="field">
-                <label>Skills AI / automação</label>
-                <input
-                  value={(profile.skills.aiAutomation || []).join(", ")}
-                  onChange={(e) =>
-                    setProfile({
-                      ...profile,
-                      skills: {
-                        ...profile.skills,
-                        aiAutomation: e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      },
-                    })
-                  }
+                <label htmlFor="p-ai">Skills AI / automação</label>
+                <ListInput
+                  key={profileVersion}
+                  id="p-ai"
+                  value={profile.skills.aiAutomation || []}
+                  onChange={(items) => setProfile({ ...profile, skills: { ...profile.skills, aiAutomation: items } })}
                 />
               </div>
               <div className="field">
-                <label>Programação</label>
-                <input
-                  value={(profile.skills.programming || []).join(", ")}
-                  onChange={(e) =>
-                    setProfile({
-                      ...profile,
-                      skills: {
-                        ...profile.skills,
-                        programming: e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      },
-                    })
-                  }
+                <label htmlFor="p-prog">Programação</label>
+                <ListInput
+                  key={profileVersion}
+                  id="p-prog"
+                  value={profile.skills.programming || []}
+                  onChange={(items) => setProfile({ ...profile, skills: { ...profile.skills, programming: items } })}
                 />
               </div>
               <div className="field">
-                <label>Pesos (perfil / skills / exp / interesses / local)</label>
-                <input
+                <label htmlFor="p-weights">Pesos (perfil / skills / exp / interesses / local)</label>
+                <ListInput
+                  key={profileVersion}
+                  id="p-weights"
                   value={[
                     profile.scoringWeights.overallProfile,
                     profile.scoringWeights.technicalSkills,
                     profile.scoringWeights.experienceSeniority,
                     profile.scoringWeights.careerInterests,
                     profile.scoringWeights.locationArrangement,
-                  ].join(", ")}
-                  onChange={(e) => {
-                    const parts = e.target.value.split(",").map((x) => Number(x.trim()));
+                  ].map(String)}
+                  onChange={(items) => {
+                    const parts = items.map(Number);
                     if (parts.length !== 5 || parts.some((n) => Number.isNaN(n))) return;
                     setProfile({
                       ...profile,
@@ -906,7 +881,7 @@ export default function App() {
           </section>
         ) : null}
 
-        {!loading && section === "dev" ? (
+        {ready && section === "dev" ? (
           <section className="panel">
             <h2>Debugging</h2>
             <p className="muted">
@@ -934,7 +909,7 @@ cd job-search/web && npm run dev
         <JobDrawer
           item={selected}
           busy={busy}
-          onClose={() => setSelected(null)}
+          onClose={closeLead}
           onStatus={(status) => void updateStatus(selected.jobId, status)}
           onPrepare={() => void prepare(selected.jobId)}
         />

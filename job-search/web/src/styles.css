@@ -95,6 +95,10 @@ a:hover {
   color: var(--accent);
 }
 
+.results-hint {
+  margin: 0 0 1rem;
+}
+
 .app-shell {
   display: grid;
   grid-template-columns: var(--nav-width) 1fr;
@@ -234,6 +238,12 @@ a:hover {
   border-color: transparent;
 }
 
+.btn-current:disabled {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .btn-ghost {
   background: transparent;
 }
@@ -347,7 +357,7 @@ a:hover {
 table.leads {
   width: 100%;
   border-collapse: collapse;
-  min-width: 980px;
+  min-width: 860px;
 }
 
 table.leads th,
@@ -410,7 +420,6 @@ table.leads tbody tr:hover {
   border: 1px solid var(--border);
   font-size: 0.75rem;
   color: var(--text-muted);
-  text-transform: capitalize;
 }
 
 .badge-apply {

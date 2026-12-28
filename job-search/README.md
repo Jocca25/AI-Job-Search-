@@ -15,7 +15,8 @@ O playground/chat do Agent SDK fica só para debugging (`Dev console` no dashboa
 
 ## O que faz
 
-- Pesquisa portais PT: Indeed, SAPO Emprego, Net-Empregos, LinkedIn Jobs, Randstad, Portal Emprego, OkEmpregos
+- Dashboard: pesquisa Net-Empregos (RSS), Bosch, Devoteam, Inetum e NielsenIQ (API pública SmartRecruiters), Landing.jobs, Remotive, Arbeitnow e Jobicy; esconde vagas sénior
+- Agente: pesquisa Indeed, SAPO Emprego, Net-Empregos, LinkedIn Jobs, Randstad, Portal Emprego, OkEmpregos
 - Scoring explicável 0–100 (perfil 30%, skills 25%, senioridade 20%, interesses 15%, localização 10%)
 - Distingue requisitos obrigatórios vs nice-to-have
 - Deduplica leads e regista actividade do agente

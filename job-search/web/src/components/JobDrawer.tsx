@@ -1,4 +1,5 @@
-import { formatDate, scoreOf, type LeadItem, type LeadStatus } from "../lib/api";
+import { useEffect } from "react";
+import { formatDate, labelOf, scoreOf, type LeadItem, type LeadStatus } from "../lib/api";
 import { RecBadge, ScorePill } from "./ScorePill";
 
 const ACTIONS: { status: LeadStatus; label: string }[] = [
@@ -18,6 +19,13 @@ type Props = {
 
 export function JobDrawer({ item, busy, onClose, onStatus, onPrepare }: Props) {
   const b = item.breakdown;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <>
       <div className="drawer-backdrop" onClick={onClose} />
@@ -38,18 +46,18 @@ export function JobDrawer({ item, busy, onClose, onStatus, onPrepare }: Props) {
         <div className="chip-row">
           <ScorePill item={item} />
           <RecBadge value={b?.recommendation} />
-          <span className="badge">{item.leadStatus.replace("_", " ")}</span>
+          <span className="badge">{labelOf(item.leadStatus)}</span>
           <span className="badge">{item.job.source}</span>
-          <span className="badge">{item.job.workArrangement || "regime n/d"}</span>
-          <span className="badge">{item.job.employmentType || "tipo n/d"}</span>
+          <span className="badge">Regime: {labelOf(item.job.workArrangement)}</span>
+          <span className="badge">Nível: {labelOf(item.job.seniority)}</span>
         </div>
 
         <div className="drawer-actions">
           {ACTIONS.map((a) => (
             <button
               key={a.status}
-              className="btn"
-              disabled={busy}
+              className={item.leadStatus === a.status ? "btn btn-current" : "btn"}
+              disabled={busy || item.leadStatus === a.status}
               onClick={() => onStatus(a.status)}
             >
               {a.label}

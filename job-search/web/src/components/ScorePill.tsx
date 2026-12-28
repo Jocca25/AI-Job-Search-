@@ -1,4 +1,4 @@
-import { scoreOf, type LeadItem } from "../lib/api";
+import { labelOf, scoreOf, type LeadItem } from "../lib/api";
 
 export function ScorePill({ item }: { item: LeadItem }) {
   const score = scoreOf(item);
@@ -8,5 +8,5 @@ export function ScorePill({ item }: { item: LeadItem }) {
 
 export function RecBadge({ value }: { value?: string }) {
   if (!value) return <span className="badge">—</span>;
-  return <span className={`badge badge-${value}`}>{value}</span>;
+  return <span className={`badge badge-${value}`}>{labelOf(value)}</span>;
 }

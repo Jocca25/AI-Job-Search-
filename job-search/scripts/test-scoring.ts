@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { scoreJobFit } from "../bot/lib/scoring.js";
+import { matchesLocation, matchesQuery } from "../bot/lib/fetch-jobs.js";
+import { inferSeniority, scoreJobFit } from "../bot/lib/scoring.js";
 import type { CvProfile, JobListing } from "../bot/lib/types.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,5 +75,26 @@ if (b.score100 >= a.score100) {
 if (b.breakdown.recommendation !== "skip") {
   throw new Error("Senior role should recommend skip");
 }
+
+const seniorityCases: [string, string, string][] = [
+  ["Extracurricular Internship: AI Developer", "", "internship"],
+  ["Junior Data Analyst", "You will work with senior staff and lead topics.", "junior"],
+  ["Head of Data", "", "senior"],
+  ["Data Analyst", "At least 5 years of experience in SQL.", "senior"],
+  ["Data Analyst", "Experiência de 3 anos em Power BI.", "mid"],
+  ["Data Analyst", "Work with leading companies and our senior staff.", "unknown"],
+];
+for (const [title, description, expected] of seniorityCases) {
+  const got = inferSeniority({ title, description });
+  if (got !== expected) throw new Error(`Seniority of "${title}": expected ${expected}, got ${got}`);
+}
+
+const french = scoreJobFit({ ...juniorAi, title: "Junior Data Analyst - French speaker" }, profile);
+if (french.score100 > 40) throw new Error("A required language missing from the profile should cap the score");
+
+if (matchesQuery("Retail Manager", "AI")) throw new Error("AI must not match inside other words");
+if (!matchesQuery("Data Analyst", "analista de dados")) throw new Error("PT query should match EN title");
+if (!matchesLocation("Oeiras, Portugal", false, "Lisboa")) throw new Error("Oeiras is Greater Lisbon");
+if (matchesLocation("USA", true, "Lisboa")) throw new Error("US-only remote jobs are not useful");
 
 console.log("scoring ok");
